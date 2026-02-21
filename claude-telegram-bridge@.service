@@ -1,0 +1,19 @@
+[Unit]
+Description=Claude Telegram Bridge
+After=network.target
+
+[Service]
+Type=simple
+User=%i
+WorkingDirectory=/opt/claude-telegram-bridge
+ExecStart=/opt/claude-telegram-bridge/.venv/bin/python bot.py
+Restart=on-failure
+RestartSec=10
+EnvironmentFile=/opt/claude-telegram-bridge/.env
+
+# Security hardening
+NoNewPrivileges=true
+PrivateTmp=true
+
+[Install]
+WantedBy=multi-user.target
