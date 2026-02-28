@@ -19,7 +19,7 @@ from pathlib import Path
 
 from dotenv import load_dotenv
 from telegram import Update
-from telegram.constants import ChatAction, ParseMode
+from telegram.constants import ChatAction
 from telegram.ext import (
     Application,
     CommandHandler,
@@ -102,12 +102,16 @@ def auth_required(func):
     """Decorator that restricts a handler to authorized users."""
     @functools.wraps(func)
     async def wrapper(update: Update, context: ContextTypes.DEFAULT_TYPE):
-        if not update.effective_user or not update.message:
+        message = update.message or update.edited_message
+        if not update.effective_user or not message:
+            logger.debug("Ignoring update with no effective_user or message")
             return
+        # Attach resolved message so handlers can use it uniformly
+        update._resolved_message = message  # noqa: SLF001
         user_id = update.effective_user.id
         if not is_authorized(user_id):
             logger.warning(f"Unauthorized access attempt by user {user_id}")
-            await update.message.reply_text("You are not authorized to use this bot.")
+            await message.reply_text("You are not authorized to use this bot.")
             return
         return await func(update, context)
     return wrapper
@@ -117,10 +121,16 @@ def auth_required(func):
 # Helpers
 # ---------------------------------------------------------------------------
 
+def _get_message(update: Update):
+    """Return the message object, preferring update.message over edited_message."""
+    return update.message or update.edited_message
+
+
 async def send_long_message(update: Update, text: str):
     """Split and send a message that may exceed Telegram's 4096-char limit."""
+    message = _get_message(update)
     if not text.strip():
-        await update.message.reply_text("(empty response)")
+        await message.reply_text("(empty response)")
         return
 
     chunks: list[str] = []
@@ -136,7 +146,7 @@ async def send_long_message(update: Update, text: str):
         text = text[split_at:].lstrip("\n")
 
     for chunk in chunks:
-        await update.message.reply_text(chunk)
+        await message.reply_text(chunk)
 
 
 async def run_claude(prompt: str, session: dict, files: list[str] | None = None) -> str:
@@ -284,10 +294,11 @@ async def cmd_reset(update: Update, context: ContextTypes.DEFAULT_TYPE):
 @auth_required
 async def handle_text(update: Update, context: ContextTypes.DEFAULT_TYPE):
     """Forward a text message to Claude Code."""
+    message = _get_message(update)
     session = get_session(update.effective_user.id)
-    prompt = update.message.text
+    prompt = message.text
 
-    await update.message.chat.send_action(ChatAction.TYPING)
+    await message.chat.send_action(ChatAction.TYPING)
 
     result = await run_claude(prompt, session)
     session["history"].append({"role": "user", "content": prompt})
@@ -303,8 +314,9 @@ async def handle_text(update: Update, context: ContextTypes.DEFAULT_TYPE):
 @auth_required
 async def handle_document(update: Update, context: ContextTypes.DEFAULT_TYPE):
     """Handle file uploads — save to temp and pass to Claude."""
+    message = _get_message(update)
     session = get_session(update.effective_user.id)
-    doc = update.message.document
+    doc = message.document
 
     # Download file to isolated temp directory
     file = await doc.get_file()
@@ -314,9 +326,9 @@ async def handle_document(update: Update, context: ContextTypes.DEFAULT_TYPE):
         local_path = Path(tmp_dir) / safe_name
         await file.download_to_drive(str(local_path))
 
-        caption = update.message.caption or f"I've attached a file: {safe_name}. Please review it."
+        caption = message.caption or f"I've attached a file: {safe_name}. Please review it."
 
-        await update.message.chat.send_action(ChatAction.TYPING)
+        await message.chat.send_action(ChatAction.TYPING)
 
         result = await run_claude(caption, session, files=[str(local_path)])
 
@@ -326,17 +338,18 @@ async def handle_document(update: Update, context: ContextTypes.DEFAULT_TYPE):
 @auth_required
 async def handle_photo(update: Update, context: ContextTypes.DEFAULT_TYPE):
     """Handle photo uploads."""
+    message = _get_message(update)
     session = get_session(update.effective_user.id)
-    photo = update.message.photo[-1]  # highest resolution
+    photo = message.photo[-1]  # highest resolution
 
     file = await photo.get_file()
     with tempfile.TemporaryDirectory(prefix="claude_telegram_") as tmp_dir:
         local_path = Path(tmp_dir) / f"{photo.file_id}.jpg"
         await file.download_to_drive(str(local_path))
 
-        caption = update.message.caption or "What's in this image?"
+        caption = message.caption or "What's in this image?"
 
-        await update.message.chat.send_action(ChatAction.TYPING)
+        await message.chat.send_action(ChatAction.TYPING)
 
         result = await run_claude(caption, session, files=[str(local_path)])
 
@@ -350,12 +363,17 @@ async def handle_photo(update: Update, context: ContextTypes.DEFAULT_TYPE):
 def main():
     """Start the bot."""
     if not TELEGRAM_BOT_TOKEN:
-        print("TELEGRAM_BOT_TOKEN is not set. Check your .env file.")
+        print("ERROR: TELEGRAM_BOT_TOKEN is not set. Check your .env file.")
         return
 
     if not ALLOWED_USER_IDS:
-        print("ALLOWED_USER_IDS is empty. No one will be able to use the bot.")
+        print("WARNING: ALLOWED_USER_IDS is empty. No one will be able to use the bot.")
         print("Set your Telegram user ID in .env to get started.")
+
+    logger.info(f"Allowed user IDs: {ALLOWED_USER_IDS}")
+    logger.info(f"Default model: {DEFAULT_MODEL}")
+    logger.info(f"Default work dir: {DEFAULT_WORK_DIR}")
+    logger.info(f"Claude timeout: {CLAUDE_TIMEOUT}s")
 
     app = Application.builder().token(TELEGRAM_BOT_TOKEN).build()
 
@@ -367,13 +385,19 @@ def main():
     app.add_handler(CommandHandler("status", cmd_status))
     app.add_handler(CommandHandler("reset", cmd_reset))
 
-    # Messages
+    # Messages (new messages)
     app.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, handle_text))
     app.add_handler(MessageHandler(filters.Document.ALL, handle_document))
     app.add_handler(MessageHandler(filters.PHOTO, handle_photo))
 
+    # Edited messages — also respond so the bot doesn't silently ignore edits
+    app.add_handler(MessageHandler(
+        filters.UpdateType.EDITED_MESSAGE & filters.TEXT & ~filters.COMMAND,
+        handle_text,
+    ))
+
     logger.info("Bot is starting...")
-    app.run_polling()
+    app.run_polling(allowed_updates=Update.ALL_TYPES)
 
 
 if __name__ == "__main__":
